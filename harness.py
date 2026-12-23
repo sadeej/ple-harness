@@ -56,6 +56,8 @@ STOP_BEFORE_SEC = 90
 # runs per task. The task's files carry the state from run to run.
 MAX_RUNS = 6
 RESUME_MIN_LEFT_SEC = 20 * 60
+MAX_FAILS = 10  # runs where every model call failed (quota, overload)
+FAIL_WAIT_MAX_SEC = 300
 # After a clean finish with this much time left, run one checking pass that
 # compares every deliverable with every requirement of the instruction.
 # Set HARNESS_VERIFY=0 in the environment to turn it off (cost tests).
@@ -203,6 +205,7 @@ class Run:
 
   def __init__(self, session: taskbridge.Session, model: str):
     self.session, self.model, self.replies = session, model, 0
+    self.errors = 0  # replies that ended with a model error
     self.last_stop = ""  # stop reason of the newest assistant message
     self.last_text = False  # whether that message held text
     self.tokens_in = self.tokens_out = 0
@@ -226,6 +229,7 @@ class Run:
       if text.strip():
         self.session.final_message = text.strip()
       if message.get("stopReason") == "error":
+        self.errors += 1
         await self.session.log(
             f"pi: model error: {message.get('errorMessage')}"
         )
@@ -247,6 +251,11 @@ class Run:
       )
     elif kind in ("auto_retry_start", "compaction_start"):
       await self.session.log(f"pi: {kind} {json.dumps(event)[:300]}")
+
+  @property
+  def good(self) -> int:
+    """Number of replies that were real answers, not model errors."""
+    return self.replies - self.errors
 
   @property
   def finished(self) -> bool:
@@ -301,6 +310,7 @@ async def solve(session: taskbridge.Session) -> str:
   """
   best_final = ""
   total_in = total_out = replies = 0
+  good_runs = fails = 0
   verified = False
   last_done = None
   with tempfile.TemporaryDirectory(
@@ -349,7 +359,7 @@ async def solve(session: taskbridge.Session) -> str:
           NOTE.format(workdir=session.workdir),
       ]
       prompt = session.instruction
-      for n in range(1, MAX_RUNS + 2):
+      for n in range(1, MAX_RUNS + MAX_FAILS + 2):
         session.final_message = ""
         run = Run(session, model)
         done = await taskbridge.run_process(
@@ -365,40 +375,61 @@ async def solve(session: taskbridge.Session) -> str:
         last_done = done
         total_in += run.tokens_in
         total_out += run.tokens_out
-        replies += run.replies
+        replies += run.good
         if session.final_message:
           best_final = session.final_message
         left = session.time_left()
         await session.log(
             f"harness: run {n} ended: code={done.code} stopped={done.stopped}"
-            f" finished={run.finished} replies={run.replies}"
+            f" finished={run.finished} replies={run.good} errors={run.errors}"
             f" tokens_in={run.tokens_in} tokens_out={run.tokens_out}"
             f" time_left={'none' if left is None else int(left)}"
         )
         if done.stopped or session.cancelled.is_set():
           break
-        if run.finished:
-          # a clean answer: one checking pass if there is plenty of time left
-          if (
-              verified
-              or not VERIFY_PASS
-              or left is None
-              or left < VERIFY_MIN_LEFT_SEC
+        if run.good == 0:
+          # every model call failed (quota, overload): wait, then try again
+          fails += 1
+          if fails > MAX_FAILS or (
+              left is not None and left < RESUME_MIN_LEFT_SEC
           ):
             break
-          verified = True
-          note = VERIFY_NOTE
-        else:
-          if n > MAX_RUNS or (left is not None and left < RESUME_MIN_LEFT_SEC):
-            break
-          if not run.replies and done.code != 0 and n >= 2:
-            break  # the model never answered, twice: nothing more to try
+          wait = min(30 * 2 ** (fails - 1), FAIL_WAIT_MAX_SEC)
+          if left is not None:
+            wait = min(wait, max(0, left - RESUME_MIN_LEFT_SEC))
+          await session.log(
+              f"harness: no model answer ({fails}/{MAX_FAILS}); waiting"
+              f" {int(wait)}s"
+          )
+          await asyncio.sleep(wait)
+          if not good_runs:
+            prompt = session.instruction  # nothing was done yet: start over
+            continue
           note = RESUME_NOTE
-          # a model server may be overloaded (HTTP 503): wait before retrying
-          wait = min(60 * n, max(0, (left or 0) - RESUME_MIN_LEFT_SEC))
-          if not run.replies and wait > 0:
-            await session.log(f"harness: no model answer; waiting {int(wait)}s")
-            await asyncio.sleep(wait)
+        else:
+          good_runs += 1
+          if run.finished:
+            # a clean answer: one checking pass if there is plenty of time left
+            if (
+                verified
+                or not VERIFY_PASS
+                or left is None
+                or left < VERIFY_MIN_LEFT_SEC
+            ):
+              break
+            verified = True
+            note = VERIFY_NOTE
+          else:
+            if good_runs > MAX_RUNS or (
+                left is not None and left < RESUME_MIN_LEFT_SEC
+            ):
+              break
+            note = RESUME_NOTE
+            if run.last_stop == "error":
+              # ended on a model error (overload, quota): do not restart at once
+              pause = min(60, max(0, (left or 0) - RESUME_MIN_LEFT_SEC))
+              await session.log(f"harness: ended on model error; wait {int(pause)}s")
+              await asyncio.sleep(pause)
         prompt = session.instruction + note.format(
             workdir=session.workdir, listing=await listing(session)
         )
