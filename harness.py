@@ -193,7 +193,12 @@ def configure(
   # `pi --list-models` reads the provider here
   models.write_text(json.dumps({"providers": {name: config}}))
   if not in_catalog(name, model, env):
-    config["models"] = [{"id": model, "name": model, **UNKNOWN_MODEL}]
+    limits = dict(UNKNOWN_MODEL)
+    if model.startswith("gemini-4"):
+      # Gemini 4 models: 1,048,576-token window, 65,536 max output (pi.dev
+      # catalog). The 128k default made pi compact the context and exit early.
+      limits.update(contextWindow=1048576, maxTokens=65536)
+    config["models"] = [{"id": model, "name": model, **limits}]
     models.write_text(json.dumps({"providers": {name: config}}))
   settings = {
       "defaultProjectTrust": "never",
