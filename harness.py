@@ -85,7 +85,15 @@ NOTE = (
     " rules or numeric limits, write a small script that tests your deliverable"
     " against each of them and run it before you finish. Never stop with a"
     " deliverable missing, and never ask the user a question: decide and note"
-    " your assumption in the deliverable. When you are done, reply with a short"
+    " your assumption in the deliverable. If the task ships a checker or"
+    " verification script, treat it as read-only: never edit, replace or"
+    " weaken it; copy it elsewhere if you need a variant. If the instruction"
+    " says that failing a gate (a clash, a schema or connectivity rule, a"
+    " hard limit) gives zero, passing every gate matters more than any"
+    " optimisation: when a gate still fails, simplify the design until it"
+    " passes instead of finishing. Before you finish, run the original"
+    " checker unchanged and report its real output. Never claim a check"
+    " passed unless you saw it pass. When you are done, reply with a short"
     " summary of what you delivered, where, and which checks you ran."
 )
 RESUME_NOTE = (
@@ -101,6 +109,8 @@ VERIFY_NOTE = (
     " in {workdir}. Do a final check: re-read the instruction above, list each"
     " requirement (deliverable names, paths, formats, numbers, rules, units),"
     " and verify each one against the actual files by opening or running them."
+    " Run any checker the task ships exactly as provided (restore it from its"
+    " original content if you changed it) and make every pass/fail gate pass."
     " Fix any gap or error you find. If everything is correct, change nothing."
     " Then reply with a short summary.\n\nCurrent files:\n{listing}"
 )
